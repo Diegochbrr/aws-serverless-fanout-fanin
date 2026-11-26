@@ -1,0 +1,415 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Pipeline Serverless Distribuido en AWS con patrones Fan-Out y Fan-In
+  (S3 + EventBridge + Step Functions + Lambda + SQS DLQ + CloudWatch).
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - dev
+      - prod
+    Description: Entorno de despliegue de la arquitectura serverless.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30]
+    Description: Dias de retencion de logs en Amazon CloudWatch.
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures:
+      - x86_64
+    Timeout: 30
+    MemorySize: 512
+    Environment:
+      Variables:
+        ENVIRONMENT: !Ref EnvironmentName
+        LOG_LEVEL: INFO
+
+Resources:
+  # ============================================================================
+  # 1. ALMACENAMIENTO DE IMAGENES Y REPORTES (AMAZON S3)
+  # ============================================================================
+  ImagesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # ============================================================================
+  # 2. DEAD LETTER QUEUE (AMAZON SQS) PARA RESILIENCIA Y REPROCESAMIENTO
+  # ============================================================================
+  ProcessingDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-image-processing-dlq"
+      MessageRetentionPeriod: 1209600 # 14 dias
+      VisibilityTimeout: 60
+
+  ProcessingDLQPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref ProcessingDLQ
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeToSendFailedInvocations
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt ProcessingDLQ.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt S3UploadEventRule.Arn
+
+  # ============================================================================
+  # 3. LAMBDA LAYERS (DEPENDENCIAS LINUX SIN DOCKER + UTILIDADES COMPARTIDAS)
+  # ============================================================================
+  PillowLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "${AWS::StackName}-pillow-py313"
+      Description: Libreria Pillow (manylinux2014_x86_64) para Python 3.13 generada sin Docker
+      ContentUri: layers/pillow/
+      CompatibleRuntimes:
+        - python3.13
+      CompatibleArchitectures:
+        - x86_64
+      RetentionPolicy: Delete
+
+  CommonLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub "${AWS::StackName}-common-utils"
+      Description: Logger JSON estructurado y utilidades S3 compartidas
+      ContentUri: layers/common/
+      CompatibleRuntimes:
+        - python3.13
+      CompatibleArchitectures:
+        - x86_64
+      RetentionPolicy: Delete
+
+  # ============================================================================
+  # 4. FUNCIONES LAMBDA DEL PATRON FAN-OUT (PROCESOS PARALELOS INDEPENDIENTES)
+  # ============================================================================
+  ThumbnailFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-thumbnail-worker"
+      Description: Genera miniatura optimizada (200x200 max) de la imagen cargada
+      CodeUri: src/thumbnail/
+      Handler: app.lambda_handler
+      Layers:
+        - !Ref PillowLayer
+        - !Ref CommonLayer
+      Environment:
+        Variables:
+          THUMBNAIL_MAX_WIDTH: "200"
+          THUMBNAIL_MAX_HEIGHT: "200"
+          THUMBNAIL_QUALITY: "80"
+          OUTPUT_PREFIX: "processed/thumbnail"
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref ImagesBucket
+        - S3WritePolicy:
+            BucketName: !Ref ImagesBucket
+
+  ThumbnailLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ThumbnailFunction}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  WebVersionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-web-worker"
+      Description: Genera version optimizada para navegacion web (1280px max, JPEG progresivo)
+      CodeUri: src/web/
+      Handler: app.lambda_handler
+      Layers:
+        - !Ref PillowLayer
+        - !Ref CommonLayer
+      Environment:
+        Variables:
+          WEB_MAX_WIDTH: "1280"
+          WEB_MAX_HEIGHT: "1280"
+          WEB_QUALITY: "82"
+          OUTPUT_PREFIX: "processed/web"
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref ImagesBucket
+        - S3WritePolicy:
+            BucketName: !Ref ImagesBucket
+
+  WebVersionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${WebVersionFunction}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  MobileVersionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-mobile-worker"
+      Description: Genera version ligera optimizada para dispositivos moviles (640px max)
+      CodeUri: src/mobile/
+      Handler: app.lambda_handler
+      Layers:
+        - !Ref PillowLayer
+        - !Ref CommonLayer
+      Environment:
+        Variables:
+          MOBILE_MAX_WIDTH: "640"
+          MOBILE_MAX_HEIGHT: "640"
+          MOBILE_QUALITY: "75"
+          OUTPUT_PREFIX: "processed/mobile"
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref ImagesBucket
+        - S3WritePolicy:
+            BucketName: !Ref ImagesBucket
+
+  MobileVersionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${MobileVersionFunction}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  MetadataFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-metadata-worker"
+      Description: Extrae informacion tecnica y dimensiones de la imagen original
+      CodeUri: src/metadata/
+      Handler: app.lambda_handler
+      Layers:
+        - !Ref PillowLayer
+        - !Ref CommonLayer
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref ImagesBucket
+
+  MetadataLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${MetadataFunction}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ============================================================================
+  # 5. FUNCION LAMBDA DEL PATRON FAN-IN (CONSOLIDACION FINAL)
+  # ============================================================================
+  ConsolidatorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-fan-in-consolidator"
+      Description: Consolida los resultados de las 4 ramas paralelas y escribe el JSON final en S3
+      CodeUri: src/consolidator/
+      Handler: app.lambda_handler
+      Layers:
+        - !Ref CommonLayer
+      Environment:
+        Variables:
+          REPORTS_PREFIX: "reports"
+      Policies:
+        - S3WritePolicy:
+            BucketName: !Ref ImagesBucket
+
+  ConsolidatorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ConsolidatorFunction}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ============================================================================
+  # 6. ORQUESTACION FAN-OUT / FAN-IN (AWS STEP FUNCTIONS)
+  # ============================================================================
+  StateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/vendedlogs/states/${AWS::StackName}-image-pipeline"
+      RetentionInDays: !Ref LogRetentionDays
+
+  ImageProcessingStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub "${AWS::StackName}-image-pipeline"
+      Type: STANDARD
+      DefinitionUri: statemachine/image_pipeline.asl.json
+      DefinitionSubstitutions:
+        ThumbnailFunctionArn: !GetAtt ThumbnailFunction.Arn
+        WebVersionFunctionArn: !GetAtt WebVersionFunction.Arn
+        MobileVersionFunctionArn: !GetAtt MobileVersionFunction.Arn
+        MetadataFunctionArn: !GetAtt MetadataFunction.Arn
+        ConsolidatorFunctionArn: !GetAtt ConsolidatorFunction.Arn
+        ProcessingDLQUrl: !Ref ProcessingDLQ
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt StateMachineLogGroup.Arn
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ThumbnailFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref WebVersionFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref MobileVersionFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref MetadataFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ConsolidatorFunction
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt ProcessingDLQ.QueueName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - logs:CreateLogDelivery
+                - logs:GetLogDelivery
+                - logs:UpdateLogDelivery
+                - logs:DeleteLogDelivery
+                - logs:ListLogDeliveries
+                - logs:PutResourcePolicy
+                - logs:DescribeResourcePolicies
+                - logs:DescribeLogGroups
+              Resource: "*"
+
+  # ============================================================================
+  # 7. ENRUTADOR DE EVENTOS (AMAZON EVENTBRIDGE: S3 -> STEP FUNCTIONS)
+  # ============================================================================
+  EventBridgeInvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StartStepFunctionsExecution
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref ImageProcessingStateMachine
+
+  S3UploadEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${AWS::StackName}-s3-upload-rule"
+      Description: Captura imagenes cargadas en uploads/ dentro del bucket S3 e inicia el flujo Fan-Out
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.s3
+        detail-type:
+          - Object Created
+        detail:
+          bucket:
+            name:
+              - !Ref ImagesBucket
+          object:
+            key:
+              - prefix: "uploads/"
+            size:
+              - numeric:
+                  - ">"
+                  - 0
+      Targets:
+        - Id: ImageProcessingStateMachineTarget
+          Arn: !Ref ImageProcessingStateMachine
+          RoleArn: !GetAtt EventBridgeInvokeRole.Arn
+          DeadLetterConfig:
+            Arn: !GetAtt ProcessingDLQ.Arn
+
+  # ============================================================================
+  # 8. CAPACIDAD DE REPROCESAMIENTO BAJO DEMANDA (DESDE DLQ O IMAGEN ESPECIFICA)
+  # ============================================================================
+  ReprocessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-dlq-reprocessor"
+      Description: Reprocesa eventos fallidos desde SQS DLQ o una imagen especifica bajo demanda
+      CodeUri: src/reprocessor/
+      Handler: app.lambda_handler
+      MemorySize: 256
+      Layers:
+        - !Ref CommonLayer
+      Environment:
+        Variables:
+          DLQ_URL: !Ref ProcessingDLQ
+          STATE_MACHINE_ARN: !Ref ImageProcessingStateMachine
+          DEFAULT_BUCKET: !Ref ImagesBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - sqs:ReceiveMessage
+                - sqs:DeleteMessage
+                - sqs:GetQueueAttributes
+              Resource: !GetAtt ProcessingDLQ.Arn
+            - Effect: Allow
+              Action:
+                - states:StartExecution
+              Resource: !Ref ImageProcessingStateMachine
+
+  ReprocessorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ReprocessorFunction}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ============================================================================
+  # 9. ALARMA DE OBSERVABILIDAD EN AMAZON CLOUDWATCH SOBRE LA DLQ
+  # ============================================================================
+  DLQMessagesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-dlq-messages-alarm"
+      AlarmDescription: Alerta cuando existen mensajes fallidos pendientes en la Dead Letter Queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ProcessingDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  ImagesBucketName:
+    Description: Nombre del bucket S3 para subir imagenes en el prefijo uploads/
+    Value: !Ref ImagesBucket
+  StateMachineArn:
+    Description: ARN de la maquina de estados AWS Step Functions (Fan-Out / Fan-In)
+    Value: !Ref ImageProcessingStateMachine
+  ProcessingDLQUrl:
+    Description: URL de la cola SQS Dead Letter Queue para inspeccion y reprocesamiento
+    Value: !Ref ProcessingDLQ
+  ReprocessorFunctionName:
+    Description: Nombre de la funcion Lambda para reprocesar mensajes de la DLQ o imagenes especificas
+    Value: !Ref ReprocessorFunction

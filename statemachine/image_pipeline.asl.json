@@ -1,0 +1,279 @@
+{
+  "Comment": "Orquestador Serverless Fan-Out / Fan-In para procesamiento paralelo de imagenes de productos",
+  "StartAt": "CheckInputFormat",
+  "States": {
+    "CheckInputFormat": {
+      "Type": "Choice",
+      "Comment": "Soporta eventos automaticos de S3 via EventBridge y ejecuciones directas o de reprocesamiento",
+      "Choices": [
+        {
+          "Variable": "$.detail.bucket.name",
+          "IsPresent": true,
+          "Next": "NormalizeEventBridgeInput"
+        },
+        {
+          "Variable": "$.bucket",
+          "IsPresent": true,
+          "Next": "NormalizeDirectInput"
+        }
+      ],
+      "Default": "InvalidEventInputFail"
+    },
+    "NormalizeEventBridgeInput": {
+      "Type": "Pass",
+      "Parameters": {
+        "bucket.$": "$.detail.bucket.name",
+        "key.$": "$.detail.object.key",
+        "executionId.$": "$$.Execution.Id",
+        "startedAt.$": "$$.Execution.StartTime",
+        "triggerSource": "aws.s3.eventbridge"
+      },
+      "Next": "FanOutImageProcessing"
+    },
+    "NormalizeDirectInput": {
+      "Type": "Pass",
+      "Parameters": {
+        "bucket.$": "$.bucket",
+        "key.$": "$.key",
+        "executionId.$": "$$.Execution.Id",
+        "startedAt.$": "$$.Execution.StartTime",
+        "triggerSource": "manual-or-reprocessor"
+      },
+      "Next": "FanOutImageProcessing"
+    },
+    "InvalidEventInputFail": {
+      "Type": "Fail",
+      "Error": "InvalidEventStructure",
+      "Cause": "El evento de entrada no contiene 'detail.bucket.name' ni 'bucket'/'key'."
+    },
+    "FanOutImageProcessing": {
+      "Type": "Parallel",
+      "Comment": "Patron Fan-Out: distribuye el procesamiento en 4 ramas independientes y concurrentes",
+      "ResultPath": "$.parallelResults",
+      "Branches": [
+        {
+          "StartAt": "GenerateThumbnail",
+          "States": {
+            "GenerateThumbnail": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "OutputPath": "$.Payload",
+              "Parameters": {
+                "FunctionName": "${ThumbnailFunctionArn}",
+                "Payload.$": "$"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "InvalidImageError",
+                    "ImageNotFoundError"
+                  ],
+                  "MaxAttempts": 0
+                },
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.AWSLambdaException",
+                    "Lambda.SdkClientException",
+                    "Lambda.TooManyRequestsException",
+                    "States.Timeout"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0,
+                  "JitterStrategy": "FULL"
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "GenerateWebVersion",
+          "States": {
+            "GenerateWebVersion": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "OutputPath": "$.Payload",
+              "Parameters": {
+                "FunctionName": "${WebVersionFunctionArn}",
+                "Payload.$": "$"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "InvalidImageError",
+                    "ImageNotFoundError"
+                  ],
+                  "MaxAttempts": 0
+                },
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.AWSLambdaException",
+                    "Lambda.SdkClientException",
+                    "Lambda.TooManyRequestsException",
+                    "States.Timeout"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0,
+                  "JitterStrategy": "FULL"
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "GenerateMobileVersion",
+          "States": {
+            "GenerateMobileVersion": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "OutputPath": "$.Payload",
+              "Parameters": {
+                "FunctionName": "${MobileVersionFunctionArn}",
+                "Payload.$": "$"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "InvalidImageError",
+                    "ImageNotFoundError"
+                  ],
+                  "MaxAttempts": 0
+                },
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.AWSLambdaException",
+                    "Lambda.SdkClientException",
+                    "Lambda.TooManyRequestsException",
+                    "States.Timeout"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0,
+                  "JitterStrategy": "FULL"
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "ExtractMetadata",
+          "States": {
+            "ExtractMetadata": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "OutputPath": "$.Payload",
+              "Parameters": {
+                "FunctionName": "${MetadataFunctionArn}",
+                "Payload.$": "$"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "InvalidImageError",
+                    "ImageNotFoundError"
+                  ],
+                  "MaxAttempts": 0
+                },
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.AWSLambdaException",
+                    "Lambda.SdkClientException",
+                    "Lambda.TooManyRequestsException",
+                    "States.Timeout"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0,
+                  "JitterStrategy": "FULL"
+                }
+              ],
+              "End": true
+            }
+          }
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.errorInfo",
+          "Next": "PrepareDLQPayload"
+        }
+      ],
+      "Next": "ConsolidateResults"
+    },
+    "ConsolidateResults": {
+      "Type": "Task",
+      "Comment": "Patron Fan-In: sincroniza las salidas de las 4 ramas y genera el reporte JSON consolidado en S3",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "OutputPath": "$.Payload",
+      "Parameters": {
+        "FunctionName": "${ConsolidatorFunctionArn}",
+        "Payload.$": "$"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.errorInfo",
+          "Next": "PrepareDLQPayload"
+        }
+      ],
+      "End": true
+    },
+    "PrepareDLQPayload": {
+      "Type": "Pass",
+      "Parameters": {
+        "bucket.$": "$.bucket",
+        "key.$": "$.key",
+        "executionId.$": "$.executionId",
+        "triggerSource.$": "$.triggerSource",
+        "failedAt.$": "$$.State.EnteredTime",
+        "errorInfo.$": "$.errorInfo"
+      },
+      "ResultPath": "$.dlqPayload",
+      "Next": "SendFailureToDLQ"
+    },
+    "SendFailureToDLQ": {
+      "Type": "Task",
+      "Comment": "Envia el evento fallido y su contexto de error a Amazon SQS (DLQ) para auditoria y reprocesamiento",
+      "Resource": "arn:aws:states:::sqs:sendMessage",
+      "Parameters": {
+        "QueueUrl": "${ProcessingDLQUrl}",
+        "MessageBody.$": "States.JsonToString($.dlqPayload)"
+      },
+      "ResultPath": "$.dlqResult",
+      "Next": "ProcessingFailed"
+    },
+    "ProcessingFailed": {
+      "Type": "Fail",
+      "Error": "ImagePipelineExecutionFailed",
+      "Cause": "El procesamiento de la imagen fallo y el evento fue enviado a la Dead Letter Queue (SQS)."
+    }
+  }
+}

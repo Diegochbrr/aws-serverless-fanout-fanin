@@ -1,0 +1,25 @@
+# AWS SAM build artifacts
+.aws-sam/
+samconfig.toml.bak
+
+# Python virtual environments and cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Pre-downloaded Linux binary wheels inside Pillow layer (generated via scripts/build_layer.py)
+layers/pillow/python/
+
+# Local documentation and video script
+docs/
+
+# Temporary test outputs and scratch files
+tmp_test_output/
+*.log
+.DS_Store
+Thumbs.db
