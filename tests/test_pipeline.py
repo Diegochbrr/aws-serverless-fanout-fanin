@@ -33,6 +33,7 @@ mobile_app = load_lambda_module("src/mobile/app.py", "mobile_app")
 metadata_app = load_lambda_module("src/metadata/app.py", "metadata_app")
 consolidator_app = load_lambda_module("src/consolidator/app.py", "consolidator_app")
 reprocessor_app = load_lambda_module("src/reprocessor/app.py", "reprocessor_app")
+dashboard_api_app = load_lambda_module("src/api/app.py", "dashboard_api_app")
 
 
 class InMemoryS3Client:
@@ -233,4 +234,111 @@ def test_consolidator_works_without_pillow_installed(monkeypatch):
     monkeypatch.setitem(sys.modules, "PIL", None)
     reloaded_utils = load_lambda_module("layers/common/python/shared/image_utils.py", "image_utils_no_pil")
     assert reloaded_utils.extract_image_id("uploads/abc.jpg") == "abc"
+
+
+def test_dashboard_api_serves_spa_and_endpoints(monkeypatch):
+    """Valida que DashboardApiFunction sirva la SPA y consulte estado y logs."""
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setenv("STACK_NAME", "serverless-image-pipeline")
+    monkeypatch.setenv("IMAGES_BUCKET", "bucket-demo")
+    monkeypatch.setenv("STATE_MACHINE_ARN", "arn:aws:states:us-east-1:123:stateMachine:pipeline")
+    monkeypatch.setenv("DLQ_URL", "https://sqs.us-east-1.amazonaws.com/123/dlq")
+    monkeypatch.setenv("DLQ_ALARM_NAME", "dlq-alarm")
+    monkeypatch.setenv("REPROCESSOR_FUNCTION_NAME", "reproc-fn")
+
+    # 1. GET / debe retornar el HTML del frontend
+    html_res = dashboard_api_app.lambda_handler({"rawPath": "/", "requestContext": {"http": {"method": "GET"}}})
+    assert html_res["statusCode"] == 200
+    assert "PIPELINE DISTRIBUIDO FAN-OUT" in html_res["body"]
+
+    # 2. POST /api/upload-url modo corrupto
+    s3 = InMemoryS3Client()
+    corrupt_res = dashboard_api_app.lambda_handler(
+        {
+            "rawPath": "/api/upload-url",
+            "requestContext": {"http": {"method": "POST"}},
+            "body": json.dumps({"mode": "corrupt", "imageId": "demo-err"}),
+        },
+        s3_client=s3,
+    )
+    assert corrupt_res["statusCode"] == 200
+    parsed_corrupt = json.loads(corrupt_res["body"])
+    assert parsed_corrupt["imageId"] == "demo-err-corrupt"
+    assert ("bucket-demo", "uploads/demo-err-corrupt.jpg") in s3.objects
+
+    # 3. GET /api/status/{imageId}
+    t0 = datetime.now(timezone.utc)
+    s3.put_object(
+        Bucket="bucket-demo",
+        Key="reports/12345.json",
+        Body=json.dumps(
+            {
+                "imageId": "12345",
+                "status": "COMPLETED",
+                "thumbnail": "s3://bucket-demo/processed/thumbnail/12345.jpg",
+                "web": "s3://bucket-demo/processed/web/12345.jpg",
+                "mobile": "s3://bucket-demo/processed/mobile/12345.jpg",
+                "metadata": {"width": 1920, "height": 1080},
+            }
+        ).encode("utf-8"),
+    )
+
+    class FakeS3WithPresign(InMemoryS3Client):
+        def __init__(self, base: InMemoryS3Client):
+            self.objects = base.objects
+
+        def head_object(self, Bucket: str, Key: str):
+            if (Bucket, Key) not in self.objects:
+                raise ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "HeadObject")
+            return {"ContentLength": len(self.objects[(Bucket, Key)]["Body"]), "ContentType": "application/json"}
+
+        def generate_presigned_url(self, ClientMethod: str, Params: dict, ExpiresIn: int = 3600):
+            return f"https://signed.example/{Params['Key']}"
+
+    class FakeSFNStatus:
+        def list_executions(self, **kwargs):
+            return {
+                "executions": [
+                    {
+                        "executionArn": "arn:aws:states:us-east-1:123:execution:pipeline:exec-1",
+                        "name": "exec-1",
+                        "status": "SUCCEEDED",
+                        "startDate": t0,
+                        "stopDate": t0 + timedelta(seconds=2),
+                    }
+                ]
+            }
+
+        def describe_execution(self, executionArn: str):
+            return {
+                "executionArn": executionArn,
+                "name": "exec-1",
+                "status": "SUCCEEDED",
+                "startDate": t0,
+                "stopDate": t0 + timedelta(seconds=2),
+                "input": json.dumps({"bucket": "bucket-demo", "key": "uploads/12345.jpg"}),
+            }
+
+        def get_execution_history(self, **kwargs):
+            return {
+                "events": [
+                    {"timestamp": t0 + timedelta(milliseconds=100), "type": "TaskStateEntered", "stateEnteredEventDetails": {"name": "GenerateThumbnail"}},
+                    {"timestamp": t0 + timedelta(milliseconds=900), "type": "TaskStateExited", "stateExitedEventDetails": {"name": "GenerateThumbnail"}},
+                    {"timestamp": t0 + timedelta(milliseconds=950), "type": "TaskStateEntered", "stateEnteredEventDetails": {"name": "ConsolidateResults"}},
+                    {"timestamp": t0 + timedelta(milliseconds=1300), "type": "TaskStateExited", "stateExitedEventDetails": {"name": "ConsolidateResults"}},
+                ]
+            }
+
+    st_res = dashboard_api_app.lambda_handler(
+        {"rawPath": "/api/status/12345", "requestContext": {"http": {"method": "GET"}}},
+        s3_client=FakeS3WithPresign(s3),
+        sfn_client=FakeSFNStatus(),
+    )
+    assert st_res["statusCode"] == 200
+    st_body = json.loads(st_res["body"])
+    assert st_body["status"] == "SUCCEEDED"
+    assert st_body["report"]["imageId"] == "12345"
+    assert st_body["telemetry"]["branches"][0]["durationMs"] == 800.0
+
 

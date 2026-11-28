@@ -41,6 +41,19 @@ Resources:
       NotificationConfiguration:
         EventBridgeConfiguration:
           EventBridgeEnabled: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - "*"
+            AllowedMethods:
+              - GET
+              - PUT
+              - HEAD
+            AllowedOrigins:
+              - "*"
+            ExposedHeaders:
+              - ETag
+            MaxAge: 3600
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
@@ -400,7 +413,101 @@ Resources:
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
 
+  # ============================================================================
+  # 10. FRONTEND Y API SERVERLESS DE DEMOSTRACION Y OBSERVABILIDAD (HTTP API)
+  # ============================================================================
+  DashboardHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins:
+          - "*"
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+
+  DashboardApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-dashboard-api"
+      Description: Sirve el frontend web y expone telemetria en tiempo real de S3, Step Functions, CloudWatch y DLQ
+      CodeUri: src/api/
+      Handler: app.lambda_handler
+      Timeout: 29
+      MemorySize: 512
+      Layers:
+        - !Ref PillowLayer
+        - !Ref CommonLayer
+      Environment:
+        Variables:
+          STACK_NAME: !Ref AWS::StackName
+          IMAGES_BUCKET: !Ref ImagesBucket
+          STATE_MACHINE_ARN: !Ref ImageProcessingStateMachine
+          DLQ_URL: !Ref ProcessingDLQ
+          DLQ_ALARM_NAME: !Ref DLQMessagesAlarm
+          REPROCESSOR_FUNCTION_NAME: !Ref ReprocessorFunction
+      Events:
+        RootGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DashboardHttpApi
+            Path: /
+            Method: GET
+        ProxyAny:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref DashboardHttpApi
+            Path: /{proxy+}
+            Method: ANY
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref ImagesBucket
+        - S3WritePolicy:
+            BucketName: !Ref ImagesBucket
+        - LambdaInvokePolicy:
+            FunctionName: !Ref ReprocessorFunction
+        - Statement:
+            - Effect: Allow
+              Action:
+                - states:ListExecutions
+              Resource: !Ref ImageProcessingStateMachine
+            - Effect: Allow
+              Action:
+                - states:DescribeExecution
+                - states:GetExecutionHistory
+              Resource: !Sub "arn:aws:states:${AWS::Region}:${AWS::AccountId}:execution:${AWS::StackName}-image-pipeline:*"
+            - Effect: Allow
+              Action:
+                - logs:DescribeLogStreams
+                - logs:GetLogEvents
+                - logs:FilterLogEvents
+              Resource:
+                - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-*"
+                - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-*:*"
+            - Effect: Allow
+              Action:
+                - sqs:GetQueueAttributes
+                - sqs:ReceiveMessage
+              Resource: !GetAtt ProcessingDLQ.Arn
+            - Effect: Allow
+              Action:
+                - cloudwatch:DescribeAlarms
+              Resource: !Sub "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${AWS::StackName}-dlq-messages-alarm"
+
+  DashboardApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${DashboardApiFunction}"
+      RetentionInDays: !Ref LogRetentionDays
+
 Outputs:
+  DashboardUrl:
+    Description: URL HTTPS del Frontend Serverless para demostracion en vivo
+    Value: !Sub "https://${DashboardHttpApi}.execute-api.${AWS::Region}.amazonaws.com/"
   ImagesBucketName:
     Description: Nombre del bucket S3 para subir imagenes en el prefijo uploads/
     Value: !Ref ImagesBucket

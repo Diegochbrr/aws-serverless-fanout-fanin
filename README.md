@@ -29,6 +29,7 @@ flowchart LR
   - *Fail-Fast* (`MaxAttempts: 0`) para imágenes corruptas (`InvalidImageError`), enviando el evento y su causa a **Amazon SQS (`ProcessingDLQ`)**.
   - Función `ReprocessorFunction` para reprocesar mensajes de la DLQ o imágenes puntuales de manera idempotente.
 - **Observabilidad en CloudWatch**: Logs estructurados en JSON listos para *CloudWatch Logs Insights*, trazado completo de Step Functions y alarma automática sobre mensajes visibles en la DLQ.
+- **Dashboard Web 100% Serverless**: Interfaz SPA servida desde **Amazon API Gateway (HTTP API) + AWS Lambda** para cargar imágenes mediante URLs pre-firmadas de S3, monitorear el grafo paralelo y tiempos en milisegundos de Step Functions, visualizar los artefactos y el JSON consolidado, probar el reprocesamiento de la DLQ y consultar logs de CloudWatch en tiempo real.
 - **Empaquetado Linux sin Docker**: El script [`scripts/build_layer.py`](scripts/build_layer.py) descarga directamente las ruedas precompiladas de `Pillow` para Amazon Linux 2023 (`manylinux2014_x86_64`, `cp313`) en una Lambda Layer, permitiendo ejecutar `sam build` y `sam deploy` en Windows sin contenedores Docker.
 
 ---
@@ -36,14 +37,19 @@ flowchart LR
 ## Estructura del Repositorio
 
 ```text
+├── frontend/
+│   ├── index.html                  # Interfaz SPA de demostración y observabilidad en tiempo real
+│   ├── styles.css                  # Estilos visuales modernos responsivos
+│   └── app.js                      # Cliente HTTP hacia S3 pre-signed URLs y API Gateway
 ├── layers/
 │   ├── common/python/shared/       # Logger JSON estructurado, excepciones y utilidades S3/Pillow
 │   └── pillow/                     # Capa AWS Lambda para Pillow (generada sin Docker)
 ├── scripts/
 │   ├── build_layer.py              # Descarga binarios Linux x86_64 de Pillow sin Docker
 │   ├── deploy.ps1                  # Validación, build y despliegue automatizado con AWS SAM
-│   └── demo_pipeline.py            # Pruebas en vivo en AWS (Happy Path, Error -> DLQ y Reprocesamiento)
+│   └── demo_pipeline.py            # Pruebas CLI opcionales en AWS
 ├── src/
+│   ├── api/app.py                  # API Serverless para el Frontend (S3, Step Functions, Logs y DLQ)
 │   ├── thumbnail/app.py            # Proceso paralelo 1: Miniatura (200x200 máx.)
 │   ├── web/app.py                  # Proceso paralelo 2: Versión Web (1280px, JPEG progresivo)
 │   ├── mobile/app.py               # Proceso paralelo 3: Versión Mobile (640px)

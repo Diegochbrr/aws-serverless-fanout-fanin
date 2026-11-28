@@ -14,6 +14,7 @@ htmlcov/
 
 # Pre-downloaded Linux binary wheels inside Pillow layer (generated via scripts/build_layer.py)
 layers/pillow/python/
+src/api/static/
 
 # Local documentation and video script
 docs/

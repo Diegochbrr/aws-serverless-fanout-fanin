@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pipeline Serverless Distribuido en AWS · Fan-Out y Fan-In</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="sky-backdrop" aria-hidden="true">
+    <div class="sun-orb"></div>
+    <div class="horizon-grid"></div>
+    <svg class="palm-silhouette palm-left" viewBox="0 0 260 320" fill="none">
+      <path d="M98 320C102 252 116 184 142 118" stroke="currentColor" stroke-width="11" stroke-linecap="round"/>
+      <path d="M142 118C104 92 56 88 10 108C58 76 102 74 142 118Z" fill="currentColor"/>
+      <path d="M142 118C96 68 58 46 18 46C72 34 116 58 142 118Z" fill="currentColor"/>
+      <path d="M142 118C136 64 148 26 176 4C168 48 160 84 142 118Z" fill="currentColor"/>
+      <path d="M142 118C178 76 218 60 256 68C214 84 178 98 142 118Z" fill="currentColor"/>
+      <path d="M142 118C184 102 224 108 254 136C210 124 176 120 142 118Z" fill="currentColor"/>
+    </svg>
+    <svg class="palm-silhouette palm-right" viewBox="0 0 260 320" fill="none">
+      <path d="M162 320C158 252 144 184 118 118" stroke="currentColor" stroke-width="11" stroke-linecap="round"/>
+      <path d="M118 118C156 92 204 88 250 108C202 76 158 74 118 118Z" fill="currentColor"/>
+      <path d="M118 118C164 68 202 46 242 46C188 34 144 58 118 118Z" fill="currentColor"/>
+      <path d="M118 118C124 64 112 26 84 4C92 48 100 84 118 118Z" fill="currentColor"/>
+      <path d="M118 118C82 76 42 60 4 68C46 84 82 98 118 118Z" fill="currentColor"/>
+      <path d="M118 118C76 102 36 108 6 136C50 124 84 120 118 118Z" fill="currentColor"/>
+    </svg>
+  </div>
+
+  <header class="top-hero">
+    <div class="hero-brand">
+      <span class="eyebrow-tag">ARQUITECTURA 100% SERVERLESS · AWS SAM</span>
+      <h1>PIPELINE DISTRIBUIDO FAN-OUT &amp; FAN-IN</h1>
+      <p>Procesamiento paralelo de imágenes con Amazon S3, EventBridge, Step Functions, AWS Lambda, SQS DLQ y CloudWatch</p>
+    </div>
+
+    <div class="hero-telemetry">
+      <div class="stat-chip">
+        <span class="stat-label">Bucket S3</span>
+        <strong id="bucketNameBadge" class="stat-value mono">Conectando...</strong>
+      </div>
+      <div class="stat-chip" id="dlqChip">
+        <span class="stat-label">Mensajes en SQS DLQ</span>
+        <strong id="dlqCountBadge" class="stat-value">0</strong>
+      </div>
+      <div class="stat-chip" id="alarmChip">
+        <span class="stat-label">Alarma CloudWatch</span>
+        <strong id="alarmStateBadge" class="stat-value">OK</strong>
+      </div>
+    </div>
+  </header>
+
+  <main class="dashboard-grid">
+    <!-- 1. PANEL DE CARGA DE IMAGEN Y RESILIENCIA -->
+    <section class="panel upload-panel">
+      <div class="panel-header">
+        <div>
+          <span class="step-pill">PASO 1 · INGESTA</span>
+          <h2>CARGA DE IMAGEN A AMAZON S3</h2>
+        </div>
+      </div>
+
+      <form id="uploadForm" class="upload-form">
+        <label for="fileInput" id="dropZone" class="drop-zone">
+          <input type="file" id="fileInput" accept="image/jpeg,image/png,image/webp" hidden />
+          <div id="dropPrompt" class="drop-prompt">
+            <div class="upload-icon-ring">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <strong>Arrastra una imagen aquí o haz clic para elegir</strong>
+            <span>JPG, PNG o WEBP · Subida directa mediante URL pre-firmada a <code>uploads/</code></span>
+          </div>
+          <div id="previewBox" class="preview-box hidden">
+            <img id="localPreviewImg" alt="Vista previa local" />
+            <div class="preview-meta">
+              <strong id="previewFileName">-</strong>
+              <span id="previewFileSize">-</span>
+            </div>
+          </div>
+        </label>
+
+        <div class="field-group">
+          <label for="imageIdInput">Identificador de imagen (<code>imageId</code>)</label>
+          <input type="text" id="imageIdInput" placeholder="Ej. producto-12345" autocomplete="off" />
+        </div>
+
+        <div id="uploadProgressWrap" class="progress-wrap hidden">
+          <div class="progress-bar"><div id="uploadProgressBar" class="progress-fill"></div></div>
+          <span id="uploadProgressText" class="progress-label">Subiendo a Amazon S3...</span>
+        </div>
+
+        <button type="submit" id="btnUpload" class="btn btn-primary">
+          Cargar Imagen y Ejecutar Pipeline
+        </button>
+      </form>
+
+      <div class="divider-line"></div>
+
+      <div class="resilience-box">
+        <div class="resilience-head">
+          <h3>PRUEBAS DE ERRORES Y REPROCESAMIENTO (DLQ)</h3>
+          <p>Valida captura de fallos hacia Amazon SQS y recuperación bajo demanda.</p>
+        </div>
+        <div class="resilience-actions">
+          <button type="button" id="btnCorruptTest" class="btn btn-danger-outline">
+            Simular Imagen Corrupta
+          </button>
+          <button type="button" id="btnReprocessDlq" class="btn btn-cyan-outline">
+            Reparar y Reprocesar DLQ
+          </button>
+        </div>
+        <div id="dlqPreviewBox" class="dlq-preview hidden"></div>
+      </div>
+
+      <div class="divider-line"></div>
+
+      <div class="history-box">
+        <div class="history-head">
+          <h3>EJECUCIONES RECIENTES</h3>
+          <button type="button" id="btnRefreshExecutions" class="btn-icon" title="Actualizar lista">Actualizar</button>
+        </div>
+        <div id="executionsList" class="executions-list">
+          <div class="empty-hint">Cargando historial de Step Functions...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- COLUMNA PRINCIPAL DERECHA -->
+    <div class="main-stage">
+      <!-- 2. MONITOR DE EJECUCION PARALELA (FAN-OUT & FAN-IN) -->
+      <section class="panel workflow-panel">
+        <div class="panel-header">
+          <div>
+            <span class="step-pill">PASO 2 · ORQUESTACIÓN EN TIEMPO REAL</span>
+            <h2>EJECUCIÓN PARALELA (AWS STEP FUNCTIONS)</h2>
+          </div>
+          <div class="execution-summary-badges">
+            <span id="activeImageBadge" class="badge badge-neutral">Sin selección</span>
+            <span id="overallStatusBadge" class="badge badge-idle">EN ESPERA</span>
+            <span id="totalDurationBadge" class="badge badge-mono">-- ms</span>
+          </div>
+        </div>
+
+        <div class="dag-container">
+          <div class="dag-node dag-source" id="nodeSource">
+            <span class="node-tag">EVENTO S3</span>
+            <strong>Ingesta + EventBridge</strong>
+            <small id="nodeSourceSub">uploads/{imageId}</small>
+          </div>
+
+          <div class="dag-connector"></div>
+
+          <div class="dag-parallel-group">
+            <div class="parallel-group-label">PATRÓN FAN-OUT · 4 PROCESOS LAMBDA PARALELOS</div>
+            <div class="parallel-branches-grid" id="branchesGrid">
+              <div class="dag-node branch-node" data-branch="thumbnail">
+                <div class="node-top">
+                  <span class="node-tag">RAMA 1</span>
+                  <span class="node-state-dot"></span>
+                </div>
+                <strong>Thumbnail</strong>
+                <small class="branch-time">Pendiente</small>
+              </div>
+              <div class="dag-node branch-node" data-branch="web">
+                <div class="node-top">
+                  <span class="node-tag">RAMA 2</span>
+                  <span class="node-state-dot"></span>
+                </div>
+                <strong>Versión Web</strong>
+                <small class="branch-time">Pendiente</small>
+              </div>
+              <div class="dag-node branch-node" data-branch="mobile">
+                <div class="node-top">
+                  <span class="node-tag">RAMA 3</span>
+                  <span class="node-state-dot"></span>
+                </div>
+                <strong>Versión Mobile</strong>
+                <small class="branch-time">Pendiente</small>
+              </div>
+              <div class="dag-node branch-node" data-branch="metadata">
+                <div class="node-top">
+                  <span class="node-tag">RAMA 4</span>
+                  <span class="node-state-dot"></span>
+                </div>
+                <strong>Metadata</strong>
+                <small class="branch-time">Pendiente</small>
+              </div>
+            </div>
+          </div>
+
+          <div class="dag-connector"></div>
+
+          <div class="dag-sink-stack">
+            <div class="dag-node dag-fanin" id="nodeConsolidator">
+              <span class="node-tag">PATRÓN FAN-IN</span>
+              <strong>Consolidación JSON</strong>
+              <small id="nodeConsolidatorSub">Barrera de sincronización</small>
+            </div>
+            <div class="dag-node dag-dlq hidden" id="nodeDlqCatch">
+              <span class="node-tag">RESILIENCIA CATCH</span>
+              <strong>Envío a SQS DLQ</strong>
+              <small id="nodeDlqSub">Error capturado</small>
+            </div>
+          </div>
+        </div>
+
+        <!-- Cronograma Gantt de ejecucion concurrente -->
+        <div class="timeline-card">
+          <div class="timeline-head">
+            <span>CRONOGRAMA DE CONCURRENCIA EN MILISEGUNDOS (HISTORIAL REAL DE STEP FUNCTIONS)</span>
+            <span id="timelineScaleLabel" class="mono">Escala: --</span>
+          </div>
+          <div id="timelineRows" class="timeline-rows">
+            <div class="empty-hint">Sube una imagen o selecciona una ejecución para visualizar la superposición temporal de las 4 ramas.</div>
+          </div>
+        </div>
+
+        <div id="errorBanner" class="error-banner hidden"></div>
+      </section>
+
+      <!-- 3. CONSOLIDACION DE RESULTADOS (FAN-IN) -->
+      <section class="panel results-panel">
+        <div class="panel-header">
+          <div>
+            <span class="step-pill">PASO 3 · SALIDA CONSOLIDADA</span>
+            <h2>CONSOLIDACIÓN DE RESULTADOS (PATRÓN FAN-IN)</h2>
+          </div>
+          <div class="panel-actions">
+            <button type="button" id="btnCopyJson" class="btn btn-sm btn-ghost" disabled>Copiar JSON</button>
+            <a id="btnDownloadJson" class="btn btn-sm btn-ghost disabled-link" href="#" target="_blank" rel="noopener">Descargar Reporte</a>
+          </div>
+        </div>
+
+        <div id="resultsEmptyState" class="empty-panel-state">
+          Cuando finalicen los 4 procesos paralelos, aquí se mostrarán las versiones optimizadas desde Amazon S3, los metadatos técnicos y el documento JSON consolidado.
+        </div>
+
+        <div id="resultsContent" class="results-content hidden">
+          <div class="gallery-grid" id="galleryGrid"></div>
+
+          <div class="report-split">
+            <div class="metadata-card">
+              <h3>METADATOS TÉCNICOS EXTRAÍDOS</h3>
+              <div id="metadataSpecs" class="specs-grid"></div>
+            </div>
+
+            <div class="json-card">
+              <div class="json-card-head">
+                <h3>DOCUMENTO FINAL EN S3 (<code>reports/{imageId}.json</code>)</h3>
+              </div>
+              <pre id="jsonReportViewer" class="json-viewer"></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. VISUALIZACION DE LOGS EN CLOUDWATCH -->
+      <section class="panel logs-panel">
+        <div class="panel-header">
+          <div>
+            <span class="step-pill">PASO 4 · OBSERVABILIDAD</span>
+            <h2>VISUALIZACIÓN DE LOGS (AMAZON CLOUDWATCH)</h2>
+          </div>
+          <div class="logs-controls">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="chkFilterActiveImage" checked />
+              <span>Filtrar por imagen seleccionada</span>
+            </label>
+            <select id="serviceSelect" class="select-control">
+              <option value="">Todas las funciones Lambda</option>
+              <option value="thumbnail-worker">thumbnail-worker</option>
+              <option value="web-worker">web-worker</option>
+              <option value="mobile-worker">mobile-worker</option>
+              <option value="metadata-worker">metadata-worker</option>
+              <option value="fan-in-consolidator">fan-in-consolidator</option>
+              <option value="dlq-reprocessor">dlq-reprocessor</option>
+            </select>
+            <button type="button" id="btnRefreshLogs" class="btn btn-sm btn-cyan-outline">Refrescar Logs</button>
+          </div>
+        </div>
+
+        <div class="logs-table-wrap">
+          <table class="logs-table">
+            <thead>
+              <tr>
+                <th>Hora (UTC)</th>
+                <th>Servicio</th>
+                <th>Nivel</th>
+                <th>Mensaje Estructurado</th>
+                <th>Duración</th>
+              </tr>
+            </thead>
+            <tbody id="logsTableBody">
+              <tr>
+                <td colspan="5" class="empty-cell">Consultando eventos en Amazon CloudWatch Logs...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <div id="toastContainer" class="toast-container"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
